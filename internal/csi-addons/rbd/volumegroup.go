@@ -544,7 +544,13 @@ func (vs *VolumeGroupServer) ModifyVolumeGroupMembership(
 	}
 
 	// beforeIDs contains the csiID as key, volume as value
-	beforeIDs := make(map[string]types.Volume, len(beforeVolumes))
+	existingMappedVolumeIDs := make(map[string]types.Volume, len(beforeVolumes))
+	// We should check for all the previous volumes for removal
+	// even if they are not present in rbd group. It might be possible,
+	// that volume got removed from the rbd layer but the reconcile failed
+	// before the OMAP data can be updated.
+	// beforeVolumeIDs contains the csiID as key, volume as value
+	beforeVolumeIDs := make(map[string]types.Volume, len(beforeVolumes))
 	// Only consider volume Ids that are present in the rbd group in the ceph backend.
 	for _, vol := range beforeVolumes {
 		name, nameErr := vol.GetName(ctx)
@@ -555,28 +561,41 @@ func (vs *VolumeGroupServer) ModifyVolumeGroupMembership(
 				vol,
 				nameErr)
 		}
+		id, idErr := vol.GetID(ctx)
+		if idErr != nil {
+			return nil, status.Errorf(
+				codes.InvalidArgument,
+				"failed to get the CSI ID of volume %q: %v",
+				vol,
+				idErr)
+		}
+
+		beforeVolumeIDs[id] = vol
+
 		// Check if the volume is present in RBD Group in the ceph backend
 		found := slices.IndexFunc(beforeVolumesInfo, func(volInfo types.GroupImageInfo) bool {
 			return volInfo.GetName() == name
 		})
 		if found != -1 {
-			id, idErr := vol.GetID(ctx)
-			if idErr != nil {
-				return nil, status.Errorf(
-					codes.InvalidArgument,
-					"failed to get the CSI ID of volume %q: %v",
-					vol,
-					idErr)
-			}
-
-			beforeIDs[id] = vol
+			existingMappedVolumeIDs[id] = vol
 		}
 	}
 
+	for _, vol := range beforeVolumes {
+		id, idErr := vol.GetID(ctx)
+		if idErr != nil {
+			return nil, status.Errorf(
+				codes.InvalidArgument,
+				"failed to get the CSI ID of volume %q: %v",
+				vol,
+				idErr)
+		}
+		beforeVolumeIDs[id] = vol
+	}
 	// check which volumes should not be part of the group
 	afterIDs := req.GetVolumeIds()
 	toRemove := make([]string, 0)
-	for id := range beforeIDs {
+	for id := range beforeVolumeIDs {
 		if !slices.Contains(afterIDs, id) {
 			toRemove = append(toRemove, id)
 		}
@@ -585,7 +604,7 @@ func (vs *VolumeGroupServer) ModifyVolumeGroupMembership(
 	// check which volumes are new to the group
 	toAdd := make([]string, 0)
 	for _, id := range afterIDs {
-		if _, ok := beforeIDs[id]; !ok {
+		if _, ok := existingMappedVolumeIDs[id]; !ok {
 			toAdd = append(toAdd, id)
 		}
 	}
@@ -617,7 +636,7 @@ func (vs *VolumeGroupServer) ModifyVolumeGroupMembership(
 
 	// remove the volume that should not be part of the group
 	for _, id := range toRemove {
-		vol := beforeIDs[id]
+		vol := beforeVolumeIDs[id]
 		err = vg.RemoveVolume(ctx, vol)
 		if err != nil {
 			return nil, status.Errorf(
